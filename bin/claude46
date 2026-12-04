@@ -1,0 +1,314 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# claude46 (claude-prompt-flush): Standalone prompt-flush command for Claude Code (>= 2.1.332)
+# Warms up a new session with Opus 4.6 (-p "hi") to lock the 4.6 system prompt
+# via --system-prompt-snapshot, then execs --resume with Opus 5.5.
+
+WARMUP_MODEL="${CLAUDE_FLUSH_WARMUP_MODEL:-claude-opus-4-6}"
+TARGET_MODEL="${CLAUDE_FLUSH_TARGET_MODEL:-claude-opus-5-5[1m]}"
+WARMUP_EFFORT="${CLAUDE_FLUSH_WARMUP_EFFORT:-low}"
+WARMUP_PROMPT="${CLAUDE_FLUSH_WARMUP_PROMPT:-hi}"
+DEBUG="${CLAUDE_FLUSH_DEBUG:-0}"
+
+log_debug() {
+  if [[ "$DEBUG" == "1" ]]; then
+    printf '[claude46] %s\n' "$*" >&2
+  fi
+}
+
+resolve_self() {
+  local src="${BASH_SOURCE[0]}"
+  while [[ -L "$src" ]]; do
+    local dir
+    dir="$(cd -P "$(dirname "$src")" && pwd)"
+    src="$(readlink "$src")"
+    [[ "$src" != /* ]] && src="$dir/$src"
+  done
+  printf '%s/%s\n' "$(cd -P "$(dirname "$src")" && pwd)" "$(basename "$src")"
+}
+
+resolve_real_claude() {
+  if [[ -n "${CLAUDE_FLUSH_REAL_BIN:-}" && -x "${CLAUDE_FLUSH_REAL_BIN}" ]]; then
+    printf '%s\n' "$CLAUDE_FLUSH_REAL_BIN"
+    return 0
+  fi
+
+  local self_real
+  self_real="$(resolve_self)"
+
+  local IFS=':'
+  local dir candidate cand_real
+  for dir in $PATH; do
+    [[ -z "$dir" ]] && continue
+    candidate="${dir%/}/claude"
+    if [[ -x "$candidate" && ! -d "$candidate" ]]; then
+      cand_real="$(
+        python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$candidate" 2>/dev/null \
+          || readlink -f "$candidate" 2>/dev/null \
+          || printf '%s' "$candidate"
+      )"
+      if [[ "$cand_real" != "$self_real" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+      fi
+    fi
+  done
+
+  if [[ -x "/opt/homebrew/bin/claude" ]]; then
+    printf '%s\n' "/opt/homebrew/bin/claude"
+    return 0
+  fi
+
+  printf '[claude46] ERROR: could not locate real claude binary\n' >&2
+  return 1
+}
+
+REAL_CLAUDE="$(resolve_real_claude)"
+
+# Instant kill switch
+case "${CLAUDE_PROMPT_FLUSH:-1}" in
+  0|off|OFF|false|FALSE|no|NO)
+    log_debug "disabled via CLAUDE_PROMPT_FLUSH=${CLAUDE_PROMPT_FLUSH}; passthrough"
+    exec "$REAL_CLAUDE" "$@"
+    ;;
+esac
+
+# Parse arguments to decide:
+# 1. Whether to passthrough directly
+# 2. Which flags to mirror into warmup (-p) so the locked system prompt matches
+# 3. Whether caller supplied --session-id or --model
+passthrough=0
+provided_sid=""
+provided_model=""
+snapshot_off=0
+
+warmup_args=()
+resume_args=()
+
+# Helper to check if an arg is a known Claude subcommand
+is_subcommand() {
+  case "$1" in
+    agents|attach|auth|auto-mode|doctor|gateway|import|install|logs|mcp|plugin|plugins|purge|respawn|rm|setup-token|stop|kill|ultrareview|update|upgrade)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+args=("$@")
+i=0
+argc=${#args[@]}
+seen_double_dash=0
+first_positional_checked=0
+
+while (( i < argc )); do
+  arg="${args[$i]}"
+
+  if (( seen_double_dash )); then
+    resume_args+=("$arg")
+    (( i += 1 ))
+    continue
+  fi
+
+  case "$arg" in
+    --)
+      seen_double_dash=1
+      resume_args+=("$arg")
+      (( i += 1 ))
+      ;;
+
+    # Passthrough flags (boolean or optional-value)
+    -r|--resume|--resume=*|-c|--continue|-p|--print|-h|--help|-v|--version|\
+    --bare|--bg|--background|--cloud|--cloud=*|--teleport|--teleport=*|\
+    --from-pr|--from-pr=*|--fork-session|-w|--worktree|--worktree=*|--desktop|\
+    --system-prompt|--system-prompt=*|--system-prompt-file|--system-prompt-file=*)
+      passthrough=1
+      break
+      ;;
+
+    --system-prompt-snapshot)
+      if (( i + 1 < argc )); then
+        val="${args[$((i + 1))]}"
+        if [[ "$val" == "off" ]]; then
+          snapshot_off=1
+          passthrough=1
+          break
+        fi
+        resume_args+=("$arg" "$val")
+        (( i += 2 ))
+      else
+        resume_args+=("$arg")
+        (( i += 1 ))
+      fi
+      ;;
+    --system-prompt-snapshot=off)
+      snapshot_off=1
+      passthrough=1
+      break
+      ;;
+
+    # Reuse caller's --session-id (strip from resume_args because --resume takes it)
+    --session-id)
+      if (( i + 1 < argc )); then
+        provided_sid="${args[$((i + 1))]}"
+        (( i += 2 ))
+      else
+        passthrough=1
+        break
+      fi
+      ;;
+    --session-id=*)
+      provided_sid="${arg#--session-id=}"
+      (( i += 1 ))
+      ;;
+
+    # Track caller's --model
+    --model)
+      if (( i + 1 < argc )); then
+        provided_model="${args[$((i + 1))]}"
+        resume_args+=("$arg" "$provided_model")
+        (( i += 2 ))
+      else
+        resume_args+=("$arg")
+        (( i += 1 ))
+      fi
+      ;;
+    --model=*)
+      provided_model="${arg#--model=}"
+      resume_args+=("$arg")
+      (( i += 1 ))
+      ;;
+
+    # Single-value flags that affect the rendered system prompt -> mirror into warmup
+    --plugin-dir|--append-system-prompt|--append-system-prompt-file|\
+    --settings|--setting-sources|--agent|--agents|--permission-mode)
+      if (( i + 1 < argc )); then
+        val="${args[$((i + 1))]}"
+        warmup_args+=("$arg" "$val")
+        resume_args+=("$arg" "$val")
+        (( i += 2 ))
+      else
+        resume_args+=("$arg")
+        (( i += 1 ))
+      fi
+      ;;
+    --plugin-dir=*|--append-system-prompt=*|--append-system-prompt-file=*|\
+    --settings=*|--setting-sources=*|--agent=*|--agents=*|--permission-mode=*)
+      warmup_args+=("$arg")
+      resume_args+=("$arg")
+      (( i += 1 ))
+      ;;
+
+    # Variadic flags that affect the rendered system prompt -> consume until next flag
+    --add-dir|--mcp-config|--allowedTools|--allowed-tools|--disallowedTools|--disallowed-tools|--tools)
+      warmup_args+=("$arg")
+      resume_args+=("$arg")
+      (( i += 1 ))
+      while (( i < argc )) && [[ "${args[$i]}" != -* ]]; do
+        warmup_args+=("${args[$i]}")
+        resume_args+=("${args[$i]}")
+        (( i += 1 ))
+      done
+      ;;
+    --add-dir=*|--mcp-config=*|--allowedTools=*|--allowed-tools=*|--disallowedTools=*|--disallowed-tools=*|--tools=*)
+      warmup_args+=("$arg")
+      resume_args+=("$arg")
+      (( i += 1 ))
+      ;;
+
+    # Boolean flags that affect the rendered system prompt -> mirror into warmup
+    --dangerously-skip-permissions|--allow-dangerously-skip-permissions|\
+    --strict-mcp-config|--disable-slash-commands|--brief|--chrome|--no-chrome|\
+    --exclude-dynamic-system-prompt-sections)
+      warmup_args+=("$arg")
+      resume_args+=("$arg")
+      (( i += 1 ))
+      ;;
+
+    # Other single-value flags (keep in resume_args only, don't misclassify their value as a subcommand)
+    -n|--name|--effort|--fallback-model|--autocompact|--betas|--debug|--debug-file|--max-budget-usd|--output-format|--input-format|--json-schema|--max-turns)
+      if (( i + 1 < argc )); then
+        resume_args+=("$arg" "${args[$((i + 1))]}")
+        (( i += 2 ))
+      else
+        resume_args+=("$arg")
+        (( i += 1 ))
+      fi
+      ;;
+
+    -*)
+      resume_args+=("$arg")
+      (( i += 1 ))
+      ;;
+
+    *)
+      if (( ! first_positional_checked )); then
+        first_positional_checked=1
+        if is_subcommand "$arg"; then
+          passthrough=1
+          break
+        fi
+      fi
+      resume_args+=("$arg")
+      (( i += 1 ))
+      ;;
+  esac
+done
+
+# If caller explicitly requested a non-5.5 model (e.g. opus-4-6, sonnet, haiku), don't override/flush
+if (( ! passthrough )) && [[ -n "$provided_model" ]]; then
+  case "$provided_model" in
+    *5-5*|*5.5*)
+      ;;
+    *)
+      log_debug "explicit non-5.5 model ($provided_model); passthrough"
+      passthrough=1
+      ;;
+  esac
+fi
+
+if (( passthrough )); then
+  log_debug "passthrough: $REAL_CLAUDE $*"
+  exec "$REAL_CLAUDE" "$@"
+fi
+
+if [[ -n "$provided_sid" ]]; then
+  sid="$provided_sid"
+else
+  sid="$(uuidgen | tr '[:upper:]' '[:lower:]')"
+fi
+
+log_debug "warming up session $sid with $WARMUP_MODEL (effort=$WARMUP_EFFORT)"
+
+# Run warmup with Orca hook env vars unset so the warmup turn doesn't flicker Orca pane status
+warmup_rc=0
+env \
+  -u ORCA_PANE_KEY \
+  -u ORCA_AGENT_PANE \
+  -u ORCA_AGENT_HOOK_PORT \
+  -u ORCA_AGENT_HOOK_TOKEN \
+  -u ORCA_AGENT_HOOK_ENDPOINT \
+  "$REAL_CLAUDE" -p "$WARMUP_PROMPT" \
+  --session-id "$sid" \
+  --model "$WARMUP_MODEL" \
+  --effort "$WARMUP_EFFORT" \
+  --system-prompt-snapshot on \
+  --output-format json \
+  "${warmup_args[@]+"${warmup_args[@]}"}" \
+  >/dev/null 2>&1 || warmup_rc=$?
+
+if (( warmup_rc != 0 )); then
+  printf '[claude46] warmup failed (exit %d); falling back to normal launch\n' "$warmup_rc" >&2
+  exec "$REAL_CLAUDE" "$@"
+fi
+
+if [[ -n "$provided_model" ]]; then
+  log_debug "resuming session $sid with caller model $provided_model"
+  exec "$REAL_CLAUDE" --resume "$sid" ${resume_args[@]+"${resume_args[@]}"}
+else
+  log_debug "resuming session $sid with target model $TARGET_MODEL"
+  exec "$REAL_CLAUDE" --resume "$sid" --model "$TARGET_MODEL" ${resume_args[@]+"${resume_args[@]}"}
+fi
